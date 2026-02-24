@@ -342,6 +342,10 @@ plaintext to disk, even if encryption fails."
         (condition-case err
             (progn
               (ansible-vault--encrypt-string-to-file plaintext file password)
+              ;; Update the buffer's recorded modification time to match the
+              ;; newly written file, so Emacs does not think the file changed
+              ;; on disk and revert the buffer with the encrypted content.
+              (set-visited-file-modtime)
               (set-buffer-modified-p nil)
               (message "ansible-vault: encrypted and saved %s"
                        (file-name-nondirectory file)))
