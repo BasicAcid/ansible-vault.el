@@ -219,26 +219,41 @@ The file is created with mode 0600 so only the current user can read it."
     (write-region password nil tmpfile nil 'silent)
     tmpfile))
 
+(defun ansible-vault--run-process (executable args)
+  "Run EXECUTABLE with ARGS synchronously; return (exit-code stdout stderr).
+Routes through /bin/sh to avoid direct-exec failures on scripts installed
+in pipx/virtualenv paths (e.g. on Ubuntu).  stdout and stderr are captured
+separately so that ansible-vault warnings never corrupt the decrypted output."
+  (let* ((quoted (mapconcat #'shell-quote-argument (cons executable args) " "))
+         (err-file (make-temp-file "ansible-vault-err-"))
+         (cmd (concat quoted " 2>" (shell-quote-argument err-file)))
+         (out-buf (generate-new-buffer " *ansible-vault*")))
+    (unwind-protect
+        (let* ((exit-code (call-process "/bin/sh" nil out-buf nil "-c" cmd))
+               (stdout (with-current-buffer out-buf (buffer-string)))
+               (stderr (with-temp-buffer
+                         (ignore-errors (insert-file-contents err-file))
+                         (buffer-string))))
+          (list exit-code stdout stderr))
+      (kill-buffer out-buf)
+      (ignore-errors (delete-file err-file)))))
+
 (defun ansible-vault--decrypt-to-string (encrypted-file password)
   "Decrypt ENCRYPTED-FILE using PASSWORD and return the plaintext as a string.
 Signals an error if decryption fails."
   (let* ((executable (ansible-vault--resolve-executable encrypted-file))
-         (pw-file (ansible-vault--make-password-file password))
-         (result nil))
+         (pw-file (ansible-vault--make-password-file password)))
     (unwind-protect
-        (with-temp-buffer
-          (let ((exit-code
-                 (call-process executable nil (current-buffer) nil
-                               "decrypt"
-                               "--vault-password-file" pw-file
-                               "--output" "-"
-                               encrypted-file)))
-            (if (zerop exit-code)
-                (setq result (buffer-string))
-              (error "ansible-vault decrypt failed: %s"
-                     (string-trim (buffer-string))))))
-      (delete-file pw-file))
-    result))
+        (pcase (ansible-vault--run-process
+                executable
+                (list "decrypt"
+                      "--vault-password-file" pw-file
+                      "--output" "-"
+                      encrypted-file))
+          (`(0 ,stdout ,_stderr) stdout)
+          (`(,_ ,_ ,stderr)
+           (error "ansible-vault decrypt failed: %s" (string-trim stderr))))
+      (delete-file pw-file))))
 
 (defun ansible-vault--encrypt-string-to-file (plaintext output-file password)
   "Encrypt PLAINTEXT using PASSWORD and write the vault file to OUTPUT-FILE.
@@ -250,16 +265,15 @@ Signals an error if encryption fails."
     (unwind-protect
         (progn
           (write-region plaintext nil input-file nil 'silent)
-          (with-temp-buffer
-            (let ((exit-code
-                   (call-process executable nil (current-buffer) nil
-                                 "encrypt"
-                                 "--vault-password-file" pw-file
-                                 "--output" output-file
-                                 input-file)))
-              (unless (zerop exit-code)
-                (error "ansible-vault encrypt failed: %s"
-                       (string-trim (buffer-string)))))))
+          (pcase (ansible-vault--run-process
+                  executable
+                  (list "encrypt"
+                        "--vault-password-file" pw-file
+                        "--output" output-file
+                        input-file))
+            (`(0 ,_ ,_))
+            (`(,_ ,_ ,stderr)
+             (error "ansible-vault encrypt failed: %s" (string-trim stderr)))))
       ;; Always clean up temp files
       (when (file-exists-p input-file)
         ;; Best-effort overwrite before deletion to avoid leaving plaintext
